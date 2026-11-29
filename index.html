@@ -214,6 +214,14 @@ dialog h2{ margin-bottom:6px; }
 dialog p{ margin:0 0 12px; color:var(--muted); font-size:0.94rem; }
 dialog textarea{ width:100%; min-height:200px; background:var(--surface-2); border:1px solid var(--line); border-radius:8px; padding:10px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:0.8rem; resize:vertical; }
 dialog .row{ display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+dialog ol{ margin:0 0 12px; padding-left:1.3em; color:var(--muted); font-size:0.94rem; }
+dialog ol li{ margin-bottom:4px; }
+dialog a{ color:var(--accent); }
+#sync-token{ width:100%; font-family:ui-monospace,Menlo,Consolas,monospace; }
+.sync-err{ color:var(--pull) !important; }
+.sync-compare{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:4px; }
+.sync-compare div{ background:var(--surface-2); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:0.88rem; }
+.sync-compare b{ display:block; margin-bottom:2px; }
 
 /* character picker */
 #combo-list{ position:absolute; z-index:60; margin:0; padding:4px; list-style:none; background:var(--surface); border:1px solid var(--line); border-radius:10px;
@@ -259,7 +267,8 @@ dialog .row{ display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
   <main id="app"></main>
 
   <footer class="tools">
-    <span>Your changes save in this browser automatically.</span>
+    <span id="sync-status">Your changes save in this browser automatically.</span>
+    <button class="btn" data-act="sync">Sync across devices</button>
     <button class="btn" data-act="backup">Back up or restore</button>
     <button class="btn quiet" data-act="reset">Reset to my starting notes</button>
   </footer>
@@ -277,6 +286,8 @@ dialog .row{ display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
     <button class="btn quiet" data-dlg="close">Close</button>
   </div>
 </dialog>
+
+<dialog id="sync"><div id="sync-body"></div></dialog>
 
 <div id="toast" role="status" aria-live="polite"><span id="toast-msg"></span><button id="toast-undo" data-toast="undo" hidden>Undo</button></div>
 
@@ -466,7 +477,8 @@ var CHAR_WEAPON = {
     }catch(e){}
     return seed();
   }
-  function save(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){} }
+  function saveLocal(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){} }
+  function save(){ state.updatedAt = Date.now(); saveLocal(); if(typeof onLocalChange === 'function') onLocalChange(); }
 
   var state = load();
   var tab = 'teams';
@@ -1040,6 +1052,218 @@ var CHAR_WEAPON = {
     commit();
   });
 
+  /* ---------- cloud sync (private GitHub Gist) ---------- */
+  var SYNC_KEY = 'wuwa-planner-sync', GIST_FILE = 'wuwa-planner.json';
+  // sync = {token, login, gistId, syncedAt (updatedAt of the last version both sides agreed on), dirty}
+  var sync = (function(){ try{ return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; }catch(e){ return {}; } })();
+  var syncState = 'idle', syncMsg = '', pushTimer = null, syncQueue = Promise.resolve(), pendingChoice = null;
+  var syncDlg = document.getElementById('sync');
+
+  function saveSync(){ try{ localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); }catch(e){} }
+  function connected(){ return !!(sync.token && sync.gistId && !pendingChoice); }
+  function queued(fn){ syncQueue = syncQueue.then(fn, fn); return syncQueue; }
+
+  function gh(method, path, body, keepalive){
+    return fetch('https://api.github.com' + path, {
+      method:method, cache:'no-store', keepalive:!!keepalive,
+      headers:{ 'Authorization':'Bearer ' + sync.token, 'Accept':'application/vnd.github+json', 'Content-Type':'application/json' },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function(r){
+      if(!r.ok){ var e = new Error('GitHub said ' + r.status); e.status = r.status; throw e; }
+      return r.status === 204 ? null : r.json();
+    });
+  }
+  function readGist(id){
+    return gh('GET', '/gists/' + id).then(function(g){
+      var f = g.files && g.files[GIST_FILE];
+      if(!f) return null;
+      return (f.truncated ? fetch(f.raw_url, {cache:'no-store'}).then(function(r){ return r.text(); }) : Promise.resolve(f.content))
+        .then(function(text){ return normalize(JSON.parse(text)); });
+    });
+  }
+  function writeGist(snapshot, keepalive){
+    var body = { files:{} };
+    body.files[GIST_FILE] = { content: JSON.stringify(snapshot) };
+    return gh('PATCH', '/gists/' + sync.gistId, body, keepalive);
+  }
+
+  function setSync(st, msg){ syncState = st; syncMsg = msg || ''; showSyncStatus(); if(syncDlg.open && !pendingChoice) renderSyncDialog(); }
+  function showSyncStatus(){
+    var el = document.getElementById('sync-status');
+    el.classList.toggle('sync-err', syncState === 'error');
+    if(!connected()){ el.textContent = 'Your changes save in this browser only.'; return; }
+    el.textContent = syncState === 'saving' ? 'Syncing…'
+      : syncState === 'error' ? 'Couldn’t sync: ' + syncMsg + '. Your changes are still saved here.'
+      : sync.dirty ? 'Changes waiting to sync.' : 'Synced across your devices.';
+  }
+  function failed(err){
+    if(err && (err.status === 401 || err.status === 403)) setSync('error', 'GitHub rejected the token. Reconnect in Sync across devices');
+    else if(err && err.status === 404) setSync('error', 'the sync copy on GitHub is missing. Reconnect in Sync across devices');
+    else setSync('error', navigator.onLine === false ? 'you’re offline' : 'couldn’t reach GitHub');
+  }
+
+  function applyRemote(remote){
+    state = remote;
+    saveLocal();
+    sync.syncedAt = remote.updatedAt || 0; sync.dirty = false; saveSync();
+    render();
+  }
+
+  function push(keepalive){
+    if(!connected()) return Promise.resolve();
+    clearTimeout(pushTimer); pushTimer = null;
+    var snapshot = JSON.parse(JSON.stringify(state));
+    setSync('saving');
+    return writeGist(snapshot, keepalive).then(function(){
+      sync.syncedAt = snapshot.updatedAt || 0;
+      if(state.updatedAt === snapshot.updatedAt) sync.dirty = false;
+      saveSync(); setSync('idle');
+    }, failed);
+  }
+
+  // Pull the GitHub copy and reconcile it with this device.
+  function pullAndMerge(){
+    if(!connected()) return Promise.resolve();
+    setSync('saving');
+    return readGist(sync.gistId).then(function(remote){
+      if(!remote) return push();
+      var remoteT = remote.updatedAt || 0;
+      if(remoteT === sync.syncedAt){ if(sync.dirty) return push(); setSync('idle'); return; } // nobody else changed it
+      if(!sync.dirty){ applyRemote(remote); setSync('idle'); return; }                        // only another device changed it
+      // Both sides changed since the last sync: keep the newer one, offer undo.
+      if(remoteT > (state.updatedAt || 0)){
+        var mine = JSON.stringify(state);
+        applyRemote(remote); setSync('idle');
+        toast('Loaded newer changes from another device.', function(){ state = JSON.parse(mine); commit(); });
+        return;
+      }
+      return push();
+    }, failed);
+  }
+
+  function onLocalChange(){
+    if(!connected()) return;
+    sync.dirty = true; saveSync(); showSyncStatus();
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(function(){ queued(function(){ return push(); }); }, 1200);
+  }
+
+  function summary(s){
+    var open = s.builds.filter(function(b){ return !b.done; }).length;
+    var when = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : 'unknown';
+    return s.teams.length + ' teams, ' + s.pulls.length + ' pulls, ' + open + ' open to-dos<br>Last changed ' + esc(when);
+  }
+  function same(a, b){
+    function strip(x){ var c = JSON.parse(JSON.stringify(x)); delete c.updatedAt; return JSON.stringify(c); }
+    return strip(a) === strip(b);
+  }
+
+  // First connection on this device: find the sync gist, or create it.
+  function connect(token){
+    sync = { token:token };
+    renderSyncDialog('Connecting…');
+    return gh('GET', '/user').then(function(u){
+      sync.login = u.login;
+      return gh('GET', '/gists?per_page=100');
+    }).then(function(list){
+      var found = list.filter(function(g){ return g.files && g.files[GIST_FILE]; })[0];
+      if(!found){
+        if(!state.updatedAt){ state.updatedAt = Date.now(); saveLocal(); }
+        var body = { description:'Wuthering Waves planner sync data', public:false, files:{} };
+        body.files[GIST_FILE] = { content: JSON.stringify(state) };
+        return gh('POST', '/gists', body).then(function(g){
+          sync.gistId = g.id; sync.syncedAt = state.updatedAt; sync.dirty = false; saveSync();
+          setSync('idle'); renderSyncDialog(null, 'Connected. This device’s data is now on GitHub. Connect your other devices with the same token.');
+        });
+      }
+      return readGist(found.id).then(function(remote){
+        sync.gistId = found.id;
+        if(!remote || same(remote, state)){
+          sync.syncedAt = (remote && remote.updatedAt) || 0; sync.dirty = !remote; saveSync();
+          return (remote ? Promise.resolve() : push()).then(function(){ setSync('idle'); renderSyncDialog(null, 'Connected.'); });
+        }
+        pendingChoice = remote;
+        renderSyncDialog();
+      });
+    }).catch(function(err){
+      sync = {}; saveSync(); setSync('idle');
+      renderSyncDialog(null, null, err && err.status === 401
+        ? 'GitHub didn’t accept that token. Check that you copied all of it.'
+        : 'Couldn’t connect to GitHub (' + ((err && err.message) || 'network error') + '). Try again.');
+    });
+  }
+
+  function renderSyncDialog(busy, note, error){
+    var b = document.getElementById('sync-body'), h = '<h2>Sync across devices</h2>';
+    if(pendingChoice){
+      h += '<p>This device and your GitHub copy both have planner data, and they’re different. Which one should every device use from now on?</p>'
+        + '<div class="sync-compare"><div><b>GitHub copy</b>' + summary(pendingChoice) + '</div><div><b>This device</b>' + summary(state) + '</div></div>'
+        + '<div class="row"><button class="btn primary" data-sync="use-remote">Use GitHub copy</button>'
+        + '<button class="btn" data-sync="use-local">Use this device</button>'
+        + '<button class="btn quiet" data-sync="close">Cancel</button></div>';
+    } else if(connected()){
+      h += '<p>Connected to GitHub as <b>' + esc(sync.login || '') + '</b>. Changes sync automatically, and the app checks for updates whenever you open it.</p>'
+        + (note ? '<p>' + esc(note) + '</p>' : '')
+        + (syncState === 'error' ? '<p class="sync-err">Couldn’t sync: ' + esc(syncMsg) + '.</p>' : '')
+        + '<div class="row"><button class="btn primary" data-sync="now"' + (syncState === 'saving' ? ' disabled' : '') + '>' + (syncState === 'saving' ? 'Syncing…' : 'Sync now') + '</button>'
+        + '<button class="btn" data-sync="disconnect">Disconnect this device</button>'
+        + '<button class="btn quiet" data-sync="close">Close</button></div>';
+    } else {
+      h += '<p>Your planner is saved to a private GitHub Gist, so the same data shows up on your phone, laptop, and any other device. Set it up once on each device:</p>'
+        + '<ol><li><a href="https://github.com/settings/tokens/new?scopes=gist&description=WuWa%20Planner%20sync" target="_blank" rel="noopener">Create a GitHub token</a> with only the <b>gist</b> permission. Set Expiration to “No expiration” so sync doesn’t stop later.</li>'
+        + '<li>Paste the token below. Use the same token on every device, so save it in your password manager.</li></ol>'
+        + '<input id="sync-token" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_…" aria-label="GitHub token">'
+        + (error ? '<p class="sync-err" style="margin-top:10px">' + esc(error) + '</p>' : '')
+        + '<div class="row"><button class="btn primary" data-sync="connect"' + (busy ? ' disabled' : '') + '>' + esc(busy || 'Connect') + '</button>'
+        + '<button class="btn quiet" data-sync="close">Close</button></div>';
+    }
+    b.innerHTML = h;
+  }
+
+  document.addEventListener('click', function(e){
+    var b = e.target.closest('[data-act="sync"],[data-sync]');
+    if(!b) return;
+    var a = b.dataset.sync;
+    if(b.dataset.act === 'sync'){
+      renderSyncDialog();
+      if(syncDlg.showModal) syncDlg.showModal(); else syncDlg.setAttribute('open','');
+    } else if(a === 'close'){
+      if(syncDlg.close) syncDlg.close(); else { syncDlg.removeAttribute('open'); onSyncDialogClose(); }
+    } else if(a === 'connect'){
+      var t = document.getElementById('sync-token').value.trim();
+      if(!t){ renderSyncDialog(null, null, 'Paste your token first.'); return; }
+      queued(function(){ return connect(t); });
+    } else if(a === 'use-remote' || a === 'use-local'){
+      var remote = pendingChoice; pendingChoice = null;
+      if(a === 'use-remote'){
+        var mine = JSON.stringify(state);
+        applyRemote(remote); setSync('idle');
+        renderSyncDialog(null, 'Connected. Loaded your GitHub copy.');
+        toast('Loaded your GitHub copy.', function(){ state = JSON.parse(mine); commit(); });
+      } else {
+        state.updatedAt = Date.now(); saveLocal(); sync.dirty = true; saveSync();
+        queued(function(){ return push(); }).then(function(){ renderSyncDialog(null, 'Connected. This device’s data is now on GitHub.'); });
+      }
+    } else if(a === 'now'){
+      queued(pullAndMerge);
+    } else if(a === 'disconnect'){
+      sync = {}; saveSync(); setSync('idle'); renderSyncDialog();
+      toast('Disconnected. This device keeps its data but stops syncing.');
+    }
+  });
+  function onSyncDialogClose(){
+    if(pendingChoice){ pendingChoice = null; sync = {}; saveSync(); setSync('idle'); toast('Sync wasn’t set up. Nothing changed.'); }
+  }
+  syncDlg.addEventListener('close', onSyncDialogClose);
+
+  // Check GitHub when the app opens or comes back to the foreground; send pending changes when leaving.
+  document.addEventListener('visibilitychange', function(){
+    if(!connected()) return;
+    if(document.visibilityState === 'visible') queued(pullAndMerge);
+    else if(sync.dirty) push(true);
+  });
+  window.addEventListener('online', function(){ if(connected()) queued(pullAndMerge); });
+
   /* footer tools, dialog, toast */
   var dlg = document.getElementById('backup');
   document.addEventListener('click', function(e){
@@ -1076,6 +1300,8 @@ var CHAR_WEAPON = {
   window.addEventListener('hashchange', function(){ readHash(); render(); });
   readHash();
   render();
+  showSyncStatus();
+  if(connected()) queued(pullAndMerge);
 })();
 </script>
 </body>
